@@ -338,6 +338,126 @@ dependencies = [
 
         assert deps.production == {"requests"}
 
+    @pytest.mark.parametrize(
+        ("file_name", "is_dev"),
+        [
+            ("requirements-dev.txt", True),
+            ("requirements_test_py310.txt", True),
+            ("requirements.ci.txt", True),
+            ("requirements-TOX.txt", True),
+            ("requirementsdev.txt", True),
+            ("dev-requirements.txt", True),
+            ("requirements-tests.txt", True),
+            ("requirements-development.txt", True),
+            ("requirements-scientific.txt", False),
+            ("requirements-social.txt", False),
+            ("requirements-pricing.txt", False),
+            ("requirements-latest.txt", False),
+            ("requirements-devices.txt", False),
+            ("requirements-toxicity.txt", False),
+        ],
+    )
+    def test_requirements_file_name_words_decide_development_dependencies(
+        self, tmp_path: Path, file_name: str, is_dev: bool
+    ) -> None:
+        req_file = tmp_path / file_name
+        req_file.write_text("numpy>=1.26\n", encoding="utf-8")
+
+        deps = ManifestParser(tmp_path).parse_requirements_file(req_file)
+
+        assert deps.development == ({"numpy"} if is_dev else set())
+        assert deps.production == (set() if is_dev else {"numpy"})
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "requests==2.31.0 --hash=sha256:abcdef",
+            "requests==2.31.0 --hash=sha256:abcdef --hash=sha256:123456\t# comment",
+            "requests==2.31.0 --hash sha256:abcdef",
+            "requests==2.31.0; python_version >= '3.8' --hash=sha256:abcdef",
+            'requests==2.31.0 --config-settings "key=value"',
+            "requests==2.31.0\t# HTTP client",
+            "requests==2.31.0 \t # HTTP client",
+            "requests @ https://example.invalid/requests.tar.gz#egg=requests --hash=sha256:abcdef",
+        ],
+    )
+    def test_requirement_options_and_inline_comments_are_stripped(
+        self, tmp_path: Path, line: str
+    ) -> None:
+        req_file = tmp_path / "requirements.txt"
+        req_file.write_text(f"{line}\nclick\n", encoding="utf-8")
+
+        deps = ManifestParser(tmp_path).parse_requirements_file(req_file)
+
+        assert deps.production == {"requests", "click"}
+
+    def test_requirements_with_hashes_on_continuation_lines(self, tmp_path: Path) -> None:
+        """This is the format written by pip-compile, uv export and poetry export."""
+        req_file = tmp_path / "requirements.txt"
+        req_file.write_text(
+            "certifi==2026.11.20 \\\n"
+            "    --hash=sha256:abcdef \\\n"
+            "    --hash=sha256:123456\n"
+            "    # via requests\n"
+            "colorama==0.4.6 ; sys_platform == 'win32' \\\n"
+            "    --hash=sha256:abcdef\n"
+            "requests==2.31.0\\\n"
+            "# a comment line ends the requirement \\\n"
+            "click \\\n",
+            encoding="utf-8",
+        )
+
+        deps = ManifestParser(tmp_path).parse_requirements_file(req_file)
+
+        assert deps.production == {"certifi", "colorama", "requests", "click"}
+
+    @pytest.mark.parametrize(
+        "directive",
+        [
+            "-r base.txt\t# base",
+            "--requirement base.txt\t# base",
+            "--requirement=base.txt\t# base",
+            "--requirement\tbase.txt",
+            '-r "base.txt"\t# base',
+            "-r \\\n    base.txt",
+        ],
+    )
+    def test_requirement_includes_with_tabs_and_continuations(
+        self, tmp_path: Path, directive: str
+    ) -> None:
+        (tmp_path / "base.txt").write_text("urllib3 --hash=sha256:abcdef\n", encoding="utf-8")
+        req_file = tmp_path / "requirements.txt"
+        req_file.write_text(f"{directive}\nclick\n", encoding="utf-8")
+
+        deps = ManifestParser(tmp_path).parse_requirements_file(req_file)
+
+        assert deps.production == {"urllib3", "click"}
+
+    @pytest.mark.parametrize(
+        ("file_name", "content"),
+        [
+            ("requirements.txt", "requests --unknown=1\n"),
+            ("requirements.txt", "requests==2.31.0 --hash=sha256:abcdef --unknown=1\n"),
+            ("requirements.txt", "requests==2.31.0 --hash=sha256:abcdef click\n"),
+            ("requirements.txt", "requests==2.31.0 --hash=\n"),
+            ("requirements.txt", "requests>>=2 --hash=sha256:abcdef\n"),
+            ("requirements.txt", "requests#comment\n"),
+            ("requirements.txt", "-r # base.txt\n"),
+            ("pyproject.toml", '[project]\ndependencies = ["requests --hash=sha256:abcdef"]\n'),
+            ("PYPROJECT.TOML", '[project]\ndependencies = ["requests --hash=sha256:abcdef"]\n'),
+            ("setup.cfg", "[options]\ninstall_requires =\n    requests --hash=sha256:abcdef\n"),
+            ("SETUP.CFG", "[options]\ninstall_requires =\n    requests --hash=sha256:abcdef\n"),
+        ],
+    )
+    def test_unsupported_requirement_options_are_still_rejected(
+        self, tmp_path: Path, file_name: str, content: str
+    ) -> None:
+        manifest = tmp_path / file_name
+        manifest.write_text(content, encoding="utf-8")
+
+        with pytest.raises(ManifestParseError):
+            ManifestParser(tmp_path).parse_file(manifest)
+
 
 class TestPep735DependencyGroupIncludes:
     """Test PEP 735 group include expansion and validation."""

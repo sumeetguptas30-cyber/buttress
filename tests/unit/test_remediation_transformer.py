@@ -279,6 +279,158 @@ def test_transformer_removes_single_module_from_multi_import():
     assert modified == "import os\nx = os.getcwd()\n"
 
 
+def test_transformer_removes_correct_dotted_alias_with_shared_root():
+    source = "import pkg.good, pkg.bad\nx = 1\n"
+
+    modified, _ = SourceCodeTransformer.remove_import(
+        Path("test.py"),
+        source,
+        target_line=1,
+        target_module="pkg.bad",
+    )
+
+    assert modified == "import pkg.good\nx = 1\n"
+
+
+def test_transformer_wraps_correct_dotted_alias_with_shared_root():
+    source = (
+        "import pkg.good, pkg.bad\n"
+        "\n"
+        "def run(value: 'pkg.bad.Type'):\n"
+        "    pass\n"
+    )
+
+    modified, _ = SourceCodeTransformer.wrap_in_type_checking(
+        Path("test.py"),
+        source,
+        target_line=1,
+        target_module="pkg.bad",
+    )
+
+    # The unrelated import must remain at module level.
+    assert "import pkg.good" in modified
+
+    # Only pkg.bad should be moved into TYPE_CHECKING.
+    assert "if TYPE_CHECKING:\n    import pkg.bad" in modified
+    assert "if TYPE_CHECKING:\n    import pkg.good" not in modified
+
+    before_guard = modified.split("if TYPE_CHECKING:", 1)[0]
+    assert "import pkg.bad" not in before_guard
+
+
+def test_transformer_dotted_alias_edge_cases():
+    # Exact match must beat an earlier suffix match.
+    assert (
+        SourceCodeTransformer.remove_import(
+            Path("test.py"),
+            "import a.pkg.bad, pkg.bad\n",
+            target_line=1,
+            target_module="pkg.bad",
+        )[0]
+        == "import a.pkg.bad\n"
+    )
+
+    # Distinct `as` aliases for the same module/symbol must respect `symbol`.
+    assert (
+        SourceCodeTransformer.remove_import(
+            Path("test.py"),
+            "import pkg.bad as b1, pkg.bad as b2\n",
+            target_line=1,
+            symbol="b2",
+            target_module="pkg.bad",
+        )[0]
+        == "import pkg.bad as b1\n"
+    )
+    assert (
+        SourceCodeTransformer.remove_import(
+            Path("test.py"),
+            "from pkg import bad as b1, bad as b2\n",
+            target_line=1,
+            symbol="b2",
+            target_module="pkg.bad",
+        )[0]
+        == "from pkg import bad as b1\n"
+    )
+
+    # Message-only targeting must select the quoted dotted alias, not the shared root.
+    assert (
+        SourceCodeTransformer.remove_import(
+            Path("test.py"),
+            "import pkg.good, pkg.bad\nx = 1\n",
+            target_line=1,
+            message="Forbidden import 'pkg.bad'",
+        )[0]
+        == "import pkg.good\nx = 1\n"
+    )
+    wrapped_msg, _ = SourceCodeTransformer.wrap_in_type_checking(
+        Path("test.py"),
+        "import pkg.good, pkg.bad\n\ndef f(x: 'pkg.bad.T') -> None:\n    pass\n",
+        target_line=1,
+        message="Forbidden import 'pkg.bad'",
+    )
+    assert "import pkg.good" in wrapped_msg
+    assert "if TYPE_CHECKING:\n    import pkg.bad" in wrapped_msg
+    assert "import pkg.bad" not in wrapped_msg.split("if TYPE_CHECKING:", 1)[0]
+
+    # Exact symbol match must beat root-package fallback (`import pkg.sub, pkg`).
+    assert (
+        SourceCodeTransformer.remove_import(
+            Path("test.py"),
+            "import pkg.sub, pkg\n",
+            target_line=1,
+            symbol="pkg",
+        )[0]
+        == "import pkg.sub\n"
+    )
+
+    # Aliased dotted imports, repeated imports, backslash multiline, and relative ImportFrom.
+    assert (
+        SourceCodeTransformer.remove_import(
+            Path("test.py"),
+            "import pkg.good as g, pkg.bad as b\nx = g.val\n",
+            target_line=1,
+            target_module="pkg.bad",
+        )[0]
+        == "import pkg.good as g\nx = g.val\n"
+    )
+    assert (
+        SourceCodeTransformer.remove_import(
+            Path("test.py"),
+            "import pkg.good, \\\n    pkg.bad, \\\n    pkg.other\nx = 1\n",
+            target_line=1,
+            target_module="pkg.bad",
+        )[0]
+        == "import pkg.good, pkg.other\nx = 1\n"
+    )
+    assert (
+        SourceCodeTransformer.remove_import(
+            Path("test.py"),
+            "import pkg.bad, pkg.good, pkg.bad\n",
+            target_line=1,
+            target_module="pkg.bad",
+        )[0]
+        == "import pkg.good, pkg.bad\n"
+    )
+    assert (
+        SourceCodeTransformer.remove_import(
+            Path("test.py"),
+            "from .pkg import good, bad\n",
+            target_line=1,
+            target_module="app.pkg.bad",
+        )[0]
+        == "from .pkg import good\n"
+    )
+    assert (
+        SourceCodeTransformer.remove_import(
+            Path("test.py"),
+            "import pkg.good, pkg.bad; import other\n",
+            target_line=1,
+            target_module="pkg.bad",
+        )[0]
+        == "import pkg.good; import other\n"
+    )
+
+
 def test_transformer_handles_semicolon_lines_in_remove_and_wrap():
     assert (
         SourceCodeTransformer.remove_import(Path("test.py"), "import bad; x = 1\n", target_line=1, symbol="bad")[0]

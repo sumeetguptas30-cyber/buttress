@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import io
+import re
 import tokenize
 from pathlib import Path
 from typing import Any, Optional
@@ -227,6 +228,9 @@ class ImportExtractorVisitor(ast.NodeVisitor):
         return ""
 
 
+_INLINE_SUPPRESSION_PATTERN = re.compile(r"#\s*buttress:\s*ignore\b(?:\[([^\]]*)\])?(?!\[)")
+
+
 def extract_inline_suppressions(
     code_text: str,
     file_path: Path,
@@ -235,18 +239,14 @@ def extract_inline_suppressions(
     """Scan tokens for `# buttress: ignore` or `# buttress: ignore[RuleName]` comments."""
     suppressions: list[Suppression] = []
     try:
-        tokens = tokenize.tokenize(io.BytesIO(code_text.encode("utf-8")).readline)
+        tokens = tokenize.generate_tokens(io.StringIO(code_text).readline)
         for tok in tokens:
             if tok.type == tokenize.COMMENT:
                 comment = tok.string.strip()
-                if "# buttress: ignore" in comment:
-                    # Extract optional rule name in brackets, e.g. # buttress: ignore[Layers]
-                    rule_name = None
-                    if "[" in comment and "]" in comment:
-                        start = comment.find("[") + 1
-                        end = comment.find("]", start)
-                        if end > start:
-                            rule_name = comment[start:end].strip()
+                match = _INLINE_SUPPRESSION_PATTERN.search(comment)
+                if match is not None:
+                    raw_rule = match.group(1)
+                    rule_name = raw_rule.strip() or None if raw_rule is not None else None
 
                     line_num, col_num = tok.start
                     loc = SourceLocation(file_path, line_num, col_num)
@@ -280,13 +280,10 @@ def extract_inline_suppressions_libcst(
 
         def visit_Comment(self, node: cst.Comment) -> None:
             comment = node.value.strip()
-            if "# buttress: ignore" in comment:
-                rule_name = None
-                if "[" in comment and "]" in comment:
-                    start = comment.find("[") + 1
-                    end = comment.find("]", start)
-                    if end > start:
-                        rule_name = comment[start:end].strip()
+            match = _INLINE_SUPPRESSION_PATTERN.search(comment)
+            if match is not None:
+                raw_rule = match.group(1)
+                rule_name = raw_rule.strip() or None if raw_rule is not None else None
 
                 pos = self.get_metadata(PositionProvider, node)
                 loc = SourceLocation(

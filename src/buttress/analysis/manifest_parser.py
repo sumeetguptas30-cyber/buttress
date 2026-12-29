@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Set
@@ -29,6 +30,26 @@ _FALLBACK_BARE_REQUIREMENT_RE = re.compile(
     r"(?P<name>[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)"
     r"(?:\s*\[\s*[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
     r"(?:\s*,\s*[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)*\s*\])?"
+)
+
+# Words in a requirements file name that mark its packages as development dependencies
+_DEV_REQUIREMENTS_WORDS = frozenset(
+    {
+        "ci", "dev", "devel", "develop", "development", "pytest",
+        "test", "testing", "tests", "tox", "unittest", "unittests",
+    }
+)
+_FILE_NAME_WORD_SEPARATOR_RE = re.compile(r"requirements?|[^a-z]+")
+
+# Like in pip, "#" only starts an inline comment after whitespace
+_INLINE_COMMENT_RE = re.compile(r"\s#.*", re.DOTALL)
+
+# Options that pip accepts after a requirement in a requirements file.
+# Anchor to the end so unknown trailing options or extra tokens still fail parsing.
+_REQ_OPTION_VALUE = r"""(?:"[^"]*"|'[^']*'|\S+)"""
+_REQUIREMENT_OPTIONS_RE = re.compile(
+    rf"(?:\s+(?:--(?:hash|global-option|config-settings?)(?:=| +|\t+){_REQ_OPTION_VALUE}"
+    rf"|-C(?:[ \t]*{_REQ_OPTION_VALUE})))+\s*$"
 )
 
 # Known distribution name -> top-level import package names
@@ -429,14 +450,15 @@ class ManifestParser:
             )
         visited.add(resolved_path)
 
-        is_dev = any(k in resolved_path.name.lower() for k in ["dev", "test", "ci", "tox"])
+        name_words = _FILE_NAME_WORD_SEPARATOR_RE.split(resolved_path.name.lower())
+        is_dev = not _DEV_REQUIREMENTS_WORDS.isdisjoint(name_words)
 
         try:
             lines = resolved_path.read_text(encoding="utf-8").splitlines()
         except (OSError, UnicodeDecodeError) as exc:
             raise ManifestParseError(str(path), str(exc)) from exc
 
-        for line in lines:
+        for line in self._join_continued_lines(lines):
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
@@ -499,20 +521,32 @@ class ManifestParser:
         return deps
 
     @staticmethod
+    def _join_continued_lines(lines: list[str]) -> Iterator[str]:
+        """Join lines that end with a backslash. Like in pip, a comment line ends the sequence."""
+        joined = ""
+        for line in lines:
+            is_comment = line.lstrip().startswith("#")
+            if line.endswith("\\") and not is_comment:
+                joined += line[:-1]
+                continue
+            yield f"{joined} {line}" if is_comment else joined + line
+            joined = ""
+        if joined:
+            yield joined
+
+    @staticmethod
     def _extract_requirement_include(line: str) -> Optional[str]:
         """Extract the target path from a -r / --requirement directive, or None if not an include."""
         if line.startswith("--requirement="):
             raw_target = line.split("=", 1)[1]
-        elif line.startswith(("-r ", "--requirement ")):
+        elif line.startswith(("-r ", "--requirement ", "--requirement\t")):
             raw_target = line.split(maxsplit=1)[1]
         elif line.startswith("-r") and not line.startswith("--"):
             raw_target = line[2:]
         else:
             return None
 
-        cleaned = raw_target.strip()
-        if " #" in cleaned:
-            cleaned = cleaned.split(" #", 1)[0].strip()
+        cleaned = _INLINE_COMMENT_RE.sub("", raw_target.strip()).strip()
         if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
             cleaned = cleaned[1:-1].strip()
         return cleaned
@@ -523,9 +557,10 @@ class ManifestParser:
         if not clean or clean.startswith("#"):
             return None
 
-        # Inline comment removal
-        if " #" in clean:
-            clean = clean.split(" #", 1)[0].strip()
+        clean = _INLINE_COMMENT_RE.sub("", clean)
+        if manifest_path.suffix.lower() not in {".toml", ".cfg"}:
+            clean = _REQUIREMENT_OPTIONS_RE.sub("", clean)
+        clean = clean.strip()
 
         if Requirement is not None:
             try:
@@ -534,7 +569,7 @@ class ManifestParser:
             except ValueError as exc:
                 raise ManifestParseError(
                     str(manifest_path),
-                    f"Invalid requirement {req_str!r}: {exc}",
+                    f"Invalid requirement {clean!r}: {exc}",
                 ) from exc
 
         match = _FALLBACK_BARE_REQUIREMENT_RE.fullmatch(clean)
@@ -542,6 +577,6 @@ class ManifestParser:
             return normalize_distribution_name(match.group("name"))
         raise ManifestParseError(
             str(manifest_path),
-            f"Cannot safely parse requirement {req_str!r} without packaging; "
+            f"Cannot safely parse requirement {clean!r} without packaging; "
             "the fallback supports only bare project names and extras.",
         )

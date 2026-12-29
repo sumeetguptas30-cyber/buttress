@@ -87,6 +87,9 @@ buttress check-external --include-optional
 buttress check-external --manifest requirements.txt -f json -o external_deps.json
 ```
 Undeclared dependencies fail in both modes. Uninstalled imports are reported but are non-fatal by default; `--strict` makes them fail with exit code `1`. JSON `"passed"` remains `false` whenever undeclared or uninstalled imports are reported, even when a non-strict run exits `0` for uninstalled imports alone.
+Requirements files with a word such as `dev`, `test`, `ci`, or `tox` in their name (for example
+`requirements-dev.txt`, but not `requirements-latest.txt`) declare development dependencies, which
+are considered with `--include-dev`.
 With `--include-dev`, PEP 735 `[dependency-groups]` are included. `{ include-group = "name" }`
 entries expand recursively in place, preserving order and repeated requirements. Missing groups,
 include cycles, invalid group names, normalized duplicates, and malformed include entries are

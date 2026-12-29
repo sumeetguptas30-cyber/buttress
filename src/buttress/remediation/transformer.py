@@ -389,16 +389,16 @@ class SemanticImportTransformer:
                 blocked_reason=verify_err,
             )
 
-        orig_stmt = "\n".join(lines[start_line - 1:end_line])
-        indent_col = SourceCodeTransformer._byte_col_to_char_col(lines[start_line - 1], node.col_offset)
-        indent = lines[start_line - 1][:indent_col]
-
-        # Extract trailing comment if any
-        trailing_comment = ""
-        last_line_text = lines[end_line - 1]
-        c_match = re.search(r"\s*(#.*)$", last_line_text)
-        if c_match:
-            trailing_comment = "  " + c_match.group(1).strip()
+        start_line, start_col, end_line, end_col = cls._ast_span_to_char_coords(
+            lines, node, len(lines[end_line - 1])
+        )
+        first_line = lines[start_line - 1]
+        last_line = lines[end_line - 1]
+        prefix = first_line[:start_col]
+        suffix = last_line[end_col:]
+        indent_match = re.match(r"[ \t]*", first_line)
+        indent = indent_match.group(0) if indent_match else ""
+        shared_line = bool(prefix.strip()) or bool(re.match(r"\s*;", suffix))
 
         bound_name_changed = False
         references_rewritten = 0
@@ -410,8 +410,7 @@ class SemanticImportTransformer:
         if remaining:
             parts = ", ".join(f"{a.name} as {a.asname}" if a.asname else a.name for a in remaining)
             original_prefix = f"from {node_mod} " if isinstance(node, ast.ImportFrom) else ""
-            retained = f"{indent}{original_prefix}import {parts}{trailing_comment}\n"
-            trailing_comment = ""
+            retained = f"{original_prefix}import {parts}"
 
         if isinstance(node, ast.ImportFrom):
             if parent_import and matching_alias:
@@ -432,7 +431,6 @@ class SemanticImportTransformer:
                         bound_name_changed = True
                     sym_parts.append(f"{name} as {a.asname}" if a.asname else name)
                 redirected = f"from {eff_new_module} import {', '.join(sym_parts)}"
-            new_stmt = f"{retained}{indent}{redirected}{trailing_comment}"
         else:
             assert matching_alias is not None
             alias = matching_alias
@@ -446,7 +444,6 @@ class SemanticImportTransformer:
                 redirected = f"import {eff_new_module}"
                 if alias.asname:
                     redirected += f" as {alias.asname}"
-            new_stmt = f"{retained}{indent}{redirected}{trailing_comment}"
             bound_name_changed = prior_binding != replacement_ref.split(".")[0]
             path_changed = not alias.asname and alias.name != replacement_ref
             if path_changed and rewrite_references:
@@ -489,17 +486,40 @@ class SemanticImportTransformer:
         else:
             safety = SafetyClassification.SAFE
 
-        if comment:
-            new_stmt = f"{indent}{comment}\n{new_stmt}"
+        if comment and shared_line:
+            return ImportTransformationResult(
+                modified_source=source,
+                edits=[],
+                safety=SafetyClassification.REQUIRES_ATTENTION,
+                fixability=FixabilityStatus.BLOCKED,
+                bound_name_changed=False,
+                references_rewritten=0,
+                explanation="Cannot safely insert a comment before an import sharing a line with other statements.",
+                blocked_reason="Multi-statement line with comment insertion requires manual remediation.",
+            )
 
-        # Construct surgical edits
+        generated = [stmt for stmt in (retained, redirected) if stmt]
+        if shared_line:
+            replacement = "; ".join(generated)
+        else:
+            replacement = ("\n" + indent).join(generated)
+        if comment:
+            replacement = f"{comment}\n{indent}{replacement}"
+
+        orig_stmt = (
+            first_line[start_col:end_col]
+            if start_line == end_line
+            else "\n".join(
+                [first_line[start_col:], *lines[start_line:end_line - 1], last_line[:end_col]]
+            )
+        )
         import_edit = FileEdit(
             file_path=Path(file_path),
             start_line=start_line,
-            start_col=0,
+            start_col=start_col,
             end_line=end_line,
-            end_col=len(lines[end_line - 1]),
-            replacement=new_stmt,
+            end_col=end_col,
+            replacement=replacement,
             original_text=orig_stmt,
         )
 
@@ -624,22 +644,74 @@ class SourceCodeTransformer:
     def _find_matching_alias(
         node: ast.Import | ast.ImportFrom,
         symbol: Optional[str],
+        target_module: Optional[str] = None,
+        message: Optional[str] = None,
     ) -> Optional[ast.alias]:
         """Match the target alias within an Import or ImportFrom AST node."""
-        if not symbol:
-            return None
-        if isinstance(node, ast.ImportFrom):
-            return next(
+
+        def _pick_alias(matches: list[ast.alias]) -> ast.alias:
+            if symbol and len(matches) > 1:
+                for alias in matches:
+                    if alias.asname == symbol or alias.name == symbol:
+                        return alias
+            return matches[0]
+
+        # 1. Prefer exact dotted/qualified module match before suffix match.
+        if target_module:
+            if isinstance(node, ast.Import):
+                exact = [a for a in node.names if a.name == target_module]
+                if exact:
+                    return _pick_alias(exact)
+                suffix = [
+                    a for a in node.names if a.name.endswith("." + target_module)
+                ]
+                if suffix:
+                    return _pick_alias(suffix)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                exact = [
+                    a
+                    for a in node.names
+                    if f"{node.module}.{a.name}" == target_module
+                ]
+                if exact:
+                    return _pick_alias(exact)
+                if node.level > 0:
+                    suffix = [
+                        a
+                        for a in node.names
+                        if target_module.endswith(f".{node.module}.{a.name}")
+                    ]
+                    if suffix:
+                        return _pick_alias(suffix)
+
+        # 2. Prefer exact symbol/alias match before message or root-package fallback.
+        if symbol:
+            exact_sym = next(
                 (a for a in node.names if a.asname == symbol or a.name == symbol),
                 None,
             )
+            if exact_sym is not None:
+                return exact_sym
+
+        # 3. Match exact quoted alias names from the finding message before root fallback.
+        if message:
+            msg_matches = [
+                a
+                for a in node.names
+                if f"'{a.name}'" in message or (a.asname and f"'{a.asname}'" in message)
+            ]
+            if msg_matches:
+                return _pick_alias(msg_matches)
+
+        # 4. Preserve root-package fallback for dotted `import pkg.sub` statements.
+        if not symbol or isinstance(node, ast.ImportFrom):
+            return None
+
         return next(
             (
                 a
                 for a in node.names
-                if a.asname == symbol
-                or a.name == symbol
-                or (not a.asname and a.name.split(".")[0] == symbol)
+                if not a.asname and a.name.split(".")[0] == symbol
             ),
             None,
         )
@@ -837,6 +909,8 @@ class SourceCodeTransformer:
         node: ast.Import | ast.ImportFrom,
         file_path: Path,
         symbol: Optional[str] = None,
+        target_module: Optional[str] = None,
+        message: Optional[str] = None,
     ) -> tuple[FileEdit, str, bool]:
         """Compute the edit to remove/split an import node and extract its standalone statement.
 
@@ -846,7 +920,9 @@ class SourceCodeTransformer:
         end_line = getattr(node, "end_lineno", start_line)
         first_line = lines[start_line - 1]
         last_line = lines[end_line - 1]
-        start_col = SourceCodeTransformer._byte_col_to_char_col(first_line, node.col_offset)
+        start_col = SourceCodeTransformer._byte_col_to_char_col(
+            first_line, node.col_offset
+        )
         end_col_byte = getattr(node, "end_col_offset", None)
         end_col = (
             SourceCodeTransformer._byte_col_to_char_col(last_line, end_col_byte)
@@ -855,7 +931,13 @@ class SourceCodeTransformer:
         )
 
         # Case 1: Multi-alias split (ast.Import or ast.ImportFrom) removing/moving one symbol
-        matching_alias = SourceCodeTransformer._find_matching_alias(node, symbol)
+        matching_alias = SourceCodeTransformer._find_matching_alias(
+            node,
+            symbol,
+            target_module=target_module,
+            message=message,
+        )
+
         if matching_alias is not None and len(node.names) > 1:
             remaining_names = [
                 (f"{a.name} as {a.asname}" if a.asname else a.name)
@@ -867,6 +949,7 @@ class SourceCodeTransformer:
                 if matching_alias.asname
                 else matching_alias.name
             )
+
             if isinstance(node, ast.ImportFrom):
                 mod_str = ("." * (node.level or 0)) + (node.module or "")
                 new_top_stmt = f"from {mod_str} import {', '.join(remaining_names)}"
@@ -910,6 +993,7 @@ class SourceCodeTransformer:
 
         semi_after = re.match(r"\s*;\s*", after)
         has_stmt_after = False
+
         if semi_after:
             rest_after = after[semi_after.end() :].strip()
             has_stmt_after = bool(rest_after) and not rest_after.startswith("#")
@@ -921,15 +1005,18 @@ class SourceCodeTransformer:
             del_end_col = end_col
 
             if has_stmt_after and semi_after:
-                # Consume the trailing '; ' so `import bad; x = 1` or `a = 1; import bad; x = 2` cleans cleanly
+                # Consume the trailing '; ' so `import bad; x = 1`
+                # or `a = 1; import bad; x = 2` cleans cleanly.
                 del_end_col += semi_after.end()
             else:
-                # No statement after: drop lone trailing ';' (preserving any '# comment') and leading '; '
+                # No statement after: drop lone trailing ';' (preserving any '# comment')
+                # and leading '; '
                 if semi_after:
                     after_semi = after[semi_after.start() :]
                     lone_semi = re.match(r"\s*;", after_semi)
                     if lone_semi:
                         del_end_col += lone_semi.end()
+
                 leading_semi = re.search(r"\s*;\s*$", before)
                 if leading_semi:
                     del_start_col = leading_semi.start()
@@ -937,8 +1024,15 @@ class SourceCodeTransformer:
             orig_slice = (
                 first_line[del_start_col:del_end_col]
                 if start_line == end_line
-                else "\n".join([first_line[del_start_col:], *lines[start_line : end_line - 1], last_line[:del_end_col]])
+                else "\n".join(
+                    [
+                        first_line[del_start_col:],
+                        *lines[start_line : end_line - 1],
+                        last_line[:del_end_col],
+                    ]
+                )
             )
+
             edit = FileEdit(
                 file_path=file_path,
                 start_line=start_line,
@@ -954,6 +1048,7 @@ class SourceCodeTransformer:
         orig_text = "\n".join(lines[start_line - 1 : end_line])
         del_end_line = end_line + 1 if end_line < len(lines) else end_line
         del_end_col = 0 if end_line < len(lines) else len(last_line)
+
         edit = FileEdit(
             file_path=file_path,
             start_line=start_line,
@@ -1001,6 +1096,8 @@ class SourceCodeTransformer:
             node=node,
             file_path=file_path,
             symbol=symbol,
+            target_module=target_module,
+            message=message,
         )
         modified = SourceCodeTransformer.apply_edits(source, [edit])
         return modified, [edit]
@@ -1071,6 +1168,8 @@ class SourceCodeTransformer:
             node=node,
             file_path=file_path,
             symbol=symbol,
+            target_module=target_module,
+            message=message,
         )
         edits: list[FileEdit] = [primary_edit]
 

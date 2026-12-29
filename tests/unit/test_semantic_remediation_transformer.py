@@ -315,6 +315,66 @@ class TestSemanticImportTransformer:
         )
         assert "    import app.security.vault as crypto  # security audit: replace in v2" in result.modified_source
 
+    def test_semicolon_line_preserves_leading_and_trailing_statements(self):
+        source = "x = 1; from app.legacy import foo, bar; y = 2\n"
+        result = SemanticImportTransformer.transform(
+            "a.py", source, 1, "app.legacy", "app.public", symbol="foo"
+        )
+        assert result.fixability == FixabilityStatus.AUTOMATIC
+        assert result.modified_source == (
+            "x = 1; from app.legacy import bar; from app.public import foo; y = 2\n"
+        )
+        assert result.modified_source.count("x = 1") == 1
+        assert result.modified_source.count("y = 2") == 1
+        ast.parse(result.modified_source)
+
+    def test_semicolon_line_single_alias_redirect_preserves_neighbors(self):
+        source = "x = 1; from app.legacy import foo; y = 2\n"
+        result = SemanticImportTransformer.transform(
+            "a.py", source, 1, "app.legacy", "app.public", symbol="foo"
+        )
+        assert result.modified_source == (
+            "x = 1; from app.public import foo; y = 2\n"
+        )
+        ast.parse(result.modified_source)
+
+    def test_indented_semicolon_line_preserves_prefix_and_suffix(self):
+        source = "def f():\n    x = 1; import app.legacy as old; y = 2\n"
+        result = SemanticImportTransformer.transform(
+            "a.py", source, 2, "app.legacy", "app.public"
+        )
+        assert result.modified_source == (
+            "def f():\n    x = 1; import app.public as old; y = 2\n"
+        )
+        ast.parse(result.modified_source)
+
+    def test_inline_suite_split_stays_in_same_suite(self):
+        source = "if True: from app.legacy import foo, bar\n"
+        result = SemanticImportTransformer.transform(
+            "a.py", source, 1, "app.legacy", "app.public", symbol="foo"
+        )
+        assert result.modified_source == (
+            "if True: from app.legacy import bar; from app.public import foo\n"
+        )
+        ast.parse(result.modified_source)
+
+    def test_semicolon_line_preserves_trailing_comment(self):
+        source = "x = 1; from app.legacy import foo, bar  # note\n"
+        result = SemanticImportTransformer.transform(
+            "a.py", source, 1, "app.legacy", "app.public", symbol="foo"
+        )
+        assert result.modified_source == (
+            "x = 1; from app.legacy import bar; from app.public import foo  # note\n"
+        )
+
+    def test_comment_insertion_on_shared_line_is_blocked(self):
+        source = "x = 1; from app.legacy import foo; y = 2\n"
+        result = SemanticImportTransformer.transform(
+            "a.py", source, 1, "app.legacy", "app.public", symbol="foo", comment="# note"
+        )
+        assert result.fixability == FixabilityStatus.BLOCKED
+        assert result.modified_source == source
+
     def test_missing_replacement_module_blocks_fix(self, tmp_path: Path):
         """When replacement module does not exist on disk with strict_verify, returns BLOCKED."""
         source = "import app.legacy.crypto as crypto\n"
